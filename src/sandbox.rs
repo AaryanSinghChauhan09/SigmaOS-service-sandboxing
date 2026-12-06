@@ -33,6 +33,7 @@ pub enum NetworkPolicy {
 
 /// Resource limits
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct ResourceLimits {
     pub max_memory_mb: Option<u64>,
     pub max_cpu_percent: Option<u8>,
@@ -40,16 +41,6 @@ pub struct ResourceLimits {
     pub max_processes: Option<usize>,
 }
 
-impl Default for ResourceLimits {
-    fn default() -> Self {
-        Self {
-            max_memory_mb: None,
-            max_cpu_percent: None,
-            max_file_handles: None,
-            max_processes: None,
-        }
-    }
-}
 
 /// Sandbox process
 #[derive(Debug, Clone)]
@@ -417,7 +408,7 @@ mod tests {
 
     #[test]
     fn test_process_sandbox_manager() {
-        let mut manager = ProcessSandboxManager::default();
+        let manager = ProcessSandboxManager::default();
         assert_eq!(manager.profiles.len(), 2); // Default profiles
     }
 
