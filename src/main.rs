@@ -1,164 +1,86 @@
-//! SigmaOS-service-sandboxing — CLI over the persistent sandboxing store.
+//! SigmaOS-service-sandboxing — sandboxing directives CLI.
 //!
 //! Commands:
-//!   sandboxing add <id> <name> [kind] [detail]
-//!   sandboxing list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   parse <file>       extract sandboxing directives from unit file
+//!   score <file>       print hardening score
+//!   live <unit>        read live values via systemctl show
+//!   filter <value>     parse SystemCallFilter
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SERVICE_SANDBOXING_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/service-sandboxing.db`.
+//! Env: SIGMAOS_SYSTEMCTL.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use service_sandboxing::{Event, Sandboxing, ServiceSandboxing};
+use service_sandboxing::{live_sandbox, parse_syscall_filter, parse_unit_sandbox, FilterKind};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-service-sandboxing: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-service-sandboxing [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 sandboxing add <id> <name> [kind] [detail]\n\
-         \x20 sandboxing list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SERVICE_SANDBOXING_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/service-sandboxing.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/service-sandboxing.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("service-sandboxing.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-service-sandboxing <parse|score|live|filter> ...");
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match ServiceSandboxing::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "sandboxing" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_sandboxing(Sandboxing {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "parse" => {
+            let Some(f) = args.get(1) else { return usage() };
+            match std::fs::read_to_string(f) {
+                Ok(text) => {
+                    let sb = parse_unit_sandbox(&text);
+                    for (k, v) in &sb.directives {
+                        println!("{k}={v}");
+                    }
+                    println!("# {} directives", sb.count());
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for it in store.sandboxings() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+        }
+        "score" => {
+            let Some(f) = args.get(1) else { return usage() };
+            match std::fs::read_to_string(f) {
+                Ok(text) => {
+                    let sb = parse_unit_sandbox(&text);
+                    println!("{}", sb.score());
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        }
+        "live" => {
+            let Some(u) = args.get(1) else { return usage() };
+            match live_sandbox(u) {
+                Ok(sb) => {
+                    for (k, v) in &sb.directives {
+                        println!("{k}={v}");
+                    }
+                    println!("# {} directives, score {}", sb.count(), sb.score());
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
+        }
+        "filter" => {
+            let Some(v) = args.get(1) else { return usage() };
+            let (kind, names) = parse_syscall_filter(v);
+            println!(
+                "kind: {}",
+                match kind {
+                    FilterKind::Allow => "allowlist",
+                    FilterKind::Block => "blocklist",
                 }
+            );
+            for n in names {
+                println!("  {n}");
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("sandboxings: {}", store.sandboxing_count());
-            println!("events: {}", store.event_count());
+            ExitCode::SUCCESS
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

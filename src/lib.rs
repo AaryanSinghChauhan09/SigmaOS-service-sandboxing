@@ -1,243 +1,289 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-service-sandboxing: service sandboxing component model.
+//! SigmaOS-service-sandboxing: systemd service sandboxing directives.
 //!
-//! Real implementation: sandboxings, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses the [Service] sandboxing hardening directives from unit
+//! files and computes a sandboxing score. Also reads live values via
+//! `systemctl show`.
+//!
+//! Covered directives (systemd.exec(5)):
+//!   NoNewPrivileges, PrivateTmp, PrivateDevices, PrivateUsers,
+//!   PrivateNetwork, PrivateIPC, PrivateMounts, PrivatePIDs,
+//!   ProtectSystem, ProtectHome, ProtectKernelTunables,
+//!   ProtectKernelModules, ProtectKernelLogs, ProtectControlGroups,
+//!   ProtectClock, ProtectHostname, ProtectProc, ProcSubset,
+//!   RestrictAddressFamilies, RestrictNamespaces, RestrictRealtime,
+//!   RestrictSUIDSGID, LockPersonality, MemoryDenyWriteExecute,
+//!   RemoveIPC, SystemCallFilter, SystemCallArchitectures,
+//!   CapabilityBoundingSet, AmbientCapabilities.
+//!
+//! Env: `SIGMAOS_SYSTEMCTL`.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::collections::BTreeSet;
+use std::io;
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sandboxing {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// All sandboxing directives we recognize, in rough "importance" order.
+pub const DIRECTIVES: &[&str] = &[
+    "NoNewPrivileges",
+    "PrivateTmp",
+    "PrivateDevices",
+    "PrivateUsers",
+    "PrivateNetwork",
+    "PrivateIPC",
+    "PrivateMounts",
+    "PrivatePIDs",
+    "ProtectSystem",
+    "ProtectHome",
+    "ProtectKernelTunables",
+    "ProtectKernelModules",
+    "ProtectKernelLogs",
+    "ProtectControlGroups",
+    "ProtectClock",
+    "ProtectHostname",
+    "ProtectProc",
+    "ProcSubset",
+    "RestrictAddressFamilies",
+    "RestrictNamespaces",
+    "RestrictRealtime",
+    "RestrictSUIDSGID",
+    "LockPersonality",
+    "MemoryDenyWriteExecute",
+    "RemoveIPC",
+    "SystemCallFilter",
+    "SystemCallArchitectures",
+    "CapabilityBoundingSet",
+    "AmbientCapabilities",
+];
+
+/// Parsed sandboxing configuration.
+#[derive(Debug, Clone, Default)]
+pub struct Sandbox {
+    /// directive → raw value (as written in unit file).
+    pub directives: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum ServiceSandboxingError {
-    EmptySandboxingName,
-    DuplicateSandboxing(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for ServiceSandboxingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptySandboxingName => write!(f, "sandboxing name must not be empty"),
-            Self::DuplicateSandboxing(id) => write!(f, "duplicate sandboxing {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+impl Sandbox {
+    /// Get a directive value.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.directives
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
-}
-
-impl std::error::Error for ServiceSandboxingError {}
-
-pub struct ServiceSandboxing {
-    pub name: String,
-    sandboxings: BTreeMap<String, Sandboxing>,
-    events: BTreeMap<String, Event>,
-}
-
-impl ServiceSandboxing {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            sandboxings: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
+    /// Whether a boolean-ish directive is enabled (yes/true/1).
+    pub fn enabled(&self, key: &str) -> bool {
+        matches!(self.get(key), Some("yes" | "true" | "1"))
     }
-
-    pub fn add_sandboxing(&mut self, item: Sandboxing) -> Result<(), ServiceSandboxingError> {
-        if item.name.trim().is_empty() {
-            return Err(ServiceSandboxingError::EmptySandboxingName);
-        }
-        let id = item.id.clone();
-        if self.sandboxings.contains_key(&id) {
-            return Err(ServiceSandboxingError::DuplicateSandboxing(id.clone()));
-        }
-        self.sandboxings.insert(id, item);
-        Ok(())
+    /// Count of directives set.
+    pub fn count(&self) -> usize {
+        self.directives.len()
     }
-
-    pub fn sandboxing_count(&self) -> usize {
-        self.sandboxings.len()
-    }
-
-    pub fn get_sandboxing(&self, id: &str) -> Option<&Sandboxing> {
-        self.sandboxings.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ServiceSandboxingError> {
-        if event.subject.trim().is_empty() {
-            return Err(ServiceSandboxingError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn sandboxings(&self) -> impl Iterator<Item = &Sandboxing> {
-        self.sandboxings.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.sandboxings.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ServiceSandboxingError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ServiceSandboxingError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ServiceSandboxingError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_sandboxing(Sandboxing {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+    /// Rough hardening score: weighted count of protective settings.
+    /// Higher = more sandboxed. Pure heuristic.
+    pub fn score(&self) -> u32 {
+        let mut s = 0u32;
+        for (k, v) in &self.directives {
+            let w = match k.as_str() {
+                "NoNewPrivileges" | "PrivateUsers" | "PrivateNetwork" | "SystemCallFilter" => 3,
+                "PrivateTmp"
+                | "PrivateDevices"
+                | "ProtectSystem"
+                | "ProtectHome"
+                | "ProtectKernelTunables"
+                | "ProtectKernelModules"
+                | "RestrictAddressFamilies"
+                | "RestrictNamespaces" => 2,
+                _ => 1,
+            };
+            // strictest values get full weight; "no"/"false" get 0
+            if matches!(v.as_str(), "no" | "false" | "~" | "") {
+                continue;
             }
+            s += w;
         }
-        Ok(store)
+        s
     }
+}
+
+/// Parse [Service] section sandboxing directives from unit text.
+/// Handles `\` continuations and `!` negation prefixes on values.
+pub fn parse_unit_sandbox(text: &str) -> Sandbox {
+    let mut sb = Sandbox::default();
+    let mut in_service = false;
+    let mut pending_key: Option<String> = None;
+    let mut pending_val = String::new();
+
+    let flush = |sb: &mut Sandbox, key: &mut Option<String>, val: &mut String| {
+        if let Some(k) = key.take() {
+            let v = val.trim().to_string();
+            if !v.is_empty() {
+                sb.directives.push((k, v));
+            }
+            val.clear();
+        }
+    };
+
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let t = line.trim();
+        if t.starts_with('[') {
+            flush(&mut sb, &mut pending_key, &mut pending_val);
+            in_service = t.starts_with("[Service]");
+            continue;
+        }
+        if !in_service || t.starts_with('#') || t.starts_with(';') || t.is_empty() {
+            continue;
+        }
+        // continuation: line ending in \ joins next
+        if let Some(k) = pending_key.take() {
+            pending_val.push(' ');
+            pending_val.push_str(t.trim_end_matches('\\').trim());
+            if !line.trim_end().ends_with('\\') {
+                let v = pending_val.trim().to_string();
+                pending_key = None;
+                if !v.is_empty() {
+                    sb.directives.push((k, v));
+                }
+                pending_val.clear();
+            } else {
+                pending_key = Some(k);
+            }
+            continue;
+        }
+        let Some(eq) = t.find('=') else { continue };
+        let key = t[..eq].trim().to_string();
+        let val = t[eq + 1..].trim().to_string();
+        if !DIRECTIVES.contains(&key.as_str()) {
+            continue;
+        }
+        if val.ends_with('\\') && !val.ends_with("\\\\") {
+            pending_key = Some(key);
+            pending_val = val.trim_end_matches('\\').trim().to_string();
+        } else {
+            sb.directives.push((key, val));
+        }
+    }
+    flush(&mut sb, &mut pending_key, &mut pending_val);
+    sb
+}
+
+/// Live sandbox values via `systemctl show` (property names are same).
+pub fn live_sandbox(unit: &str) -> io::Result<Sandbox> {
+    let props = DIRECTIVES.join(",");
+    let bin = std::env::var("SIGMAOS_SYSTEMCTL").unwrap_or_else(|_| "systemctl".into());
+    let out = Command::new(bin)
+        .args(["show", unit, "-p", &props, "--no-pager"])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("systemctl show {unit} failed")));
+    }
+    let mut sb = Sandbox::default();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(eq) = line.find('=') else { continue };
+        let (k, v) = (&line[..eq], &line[eq + 1..]);
+        if DIRECTIVES.contains(&k) && v != "[not set]" {
+            sb.directives.push((k.to_string(), v.to_string()));
+        }
+    }
+    Ok(sb)
+}
+
+/// Which syscall groups are blocked/allowed by SystemCallFilter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterKind {
+    /// @group names allowed (whitelist) — everything else blocked.
+    Allow,
+    /// @group names blocked (blacklist).
+    Block,
+}
+
+/// Parse a SystemCallFilter value → (kind, names).
+/// `~` prefix = blacklist. Names may be @groups or syscall names.
+pub fn parse_syscall_filter(v: &str) -> (FilterKind, BTreeSet<String>) {
+    let mut kind = FilterKind::Allow;
+    let mut names = BTreeSet::new();
+    for tok in v.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('~') {
+            kind = FilterKind::Block;
+            names.insert(rest.trim_start_matches('~').to_string());
+        } else {
+            names.insert(tok.to_string());
+        }
+    }
+    // systemd treats empty filter as "all blocked" for Allow kind
+    (kind, names)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_sandboxing(id: &str, name: &str) -> Sandboxing {
-        Sandboxing {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn parse_basic() {
+        let text = "[Unit]\nDescription=x\n[Service]\nExecStart=/bin/true\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\n";
+        let sb = parse_unit_sandbox(text);
+        assert_eq!(sb.get("NoNewPrivileges"), Some("yes"));
+        assert_eq!(sb.get("PrivateTmp"), Some("yes"));
+        assert_eq!(sb.get("ProtectSystem"), Some("strict"));
+        assert_eq!(sb.count(), 3);
+        assert!(sb.score() > 0);
+    }
+
+    #[test]
+    fn parse_ignores_non_service() {
+        let text = "[Service]\nNoNewPrivileges=yes\n[Unit]\nPrivateTmp=yes\n";
+        let sb = parse_unit_sandbox(text);
+        // PrivateTmp is in [Unit] — shouldn't be picked up (keys only in [Service])
+        assert_eq!(sb.get("NoNewPrivileges"), Some("yes"));
+        assert_eq!(sb.get("PrivateTmp"), None);
+    }
+
+    #[test]
+    fn parse_continuation() {
+        let text = "[Service]\nSystemCallFilter=@system-service \\\n  @network-io\n";
+        let sb = parse_unit_sandbox(text);
+        assert_eq!(
+            sb.get("SystemCallFilter"),
+            Some("@system-service @network-io")
+        );
+    }
+
+    #[test]
+    fn score_weights() {
+        let mut sb = Sandbox::default();
+        sb.directives.push(("NoNewPrivileges".into(), "yes".into()));
+        sb.directives.push(("PrivateTmp".into(), "yes".into()));
+        assert_eq!(sb.score(), 5); // 3 + 2
+        sb.directives.push(("ProtectSystem".into(), "no".into()));
+        assert_eq!(sb.score(), 5); // "no" contributes 0
+    }
+
+    #[test]
+    fn syscall_filter() {
+        let (k, names) = parse_syscall_filter("@system-service ~mount");
+        assert_eq!(k, FilterKind::Block);
+        assert!(names.contains("@system-service"));
+        assert!(names.contains("mount"));
+    }
+
+    #[test]
+    fn live_check() {
+        if std::process::Command::new("systemctl")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(sb) = live_sandbox("dbus.service") {
+            eprintln!(
+                "dbus sandbox: {} directives score={}",
+                sb.count(),
+                sb.score()
+            );
+            for (k, v) in sb.directives.iter().take(5) {
+                eprintln!("  {k}={v}");
+            }
         }
     }
-
-    #[test]
-    fn test_create() {
-        let m = ServiceSandboxing::new("ServiceSandboxing");
-        assert_eq!(m.name, "ServiceSandboxing");
-        assert_eq!(m.sandboxing_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_sandboxing() {
-        let mut m = ServiceSandboxing::new("ServiceSandboxing");
-        m.add_sandboxing(sample_sandboxing("a1", "Alpha")).unwrap();
-        assert_eq!(m.sandboxing_count(), 1);
-        assert!(m.get_sandboxing("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ServiceSandboxing::new("ServiceSandboxing");
-        assert!(m.add_sandboxing(sample_sandboxing("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ServiceSandboxing::new("ServiceSandboxing");
-        m.add_sandboxing(sample_sandboxing("x", "One")).unwrap();
-        assert!(m.add_sandboxing(sample_sandboxing("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ServiceSandboxing::new("ServiceSandboxing");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
-    }
 }
-
-/// Module extracted from the SigmaOS-system monolith.
-pub mod sandbox;
