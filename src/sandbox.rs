@@ -32,15 +32,13 @@ pub enum NetworkPolicy {
 }
 
 /// Resource limits
-#[derive(Debug, Clone)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ResourceLimits {
     pub max_memory_mb: Option<u64>,
     pub max_cpu_percent: Option<u8>,
     pub max_file_handles: Option<usize>,
     pub max_processes: Option<usize>,
 }
-
 
 /// Sandbox process
 #[derive(Debug, Clone)]
