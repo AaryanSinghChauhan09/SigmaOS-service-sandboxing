@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-service-sandboxing — sandboxing directives CLI.
 //!
 //! Commands:
