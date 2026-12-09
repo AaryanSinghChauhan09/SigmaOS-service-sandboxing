@@ -8,11 +8,11 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-service-sandboxing
 - **Description:** service sandboxing
-- **Implementation:** Rust crate — 3 source file(s), ~797 LOC
+- **Implementation:** Rust crate — 3 source file(s), ~798 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
-- **Last commit:** docs: refresh AI-AGENT-STATUS.md (generated status, connections, agent rules) (2026-12-09)
-- **Working tree:** clean
+- **Last commit:** lib: declare previously-orphaned module files (2026-12-09)
+- **Working tree:** 1 uncommitted change(s)
 
 ## Connection status
 
