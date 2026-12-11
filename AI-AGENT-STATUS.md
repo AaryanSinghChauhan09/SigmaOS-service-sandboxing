@@ -11,7 +11,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Implementation:** Rust crate — 3 source file(s), ~798 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
-- **Last commit:** docs: refresh AI-AGENT-STATUS.md (generated status, connections, agent rules) (2026-12-09)
+- **Last commit:** lib: declare previously-orphaned module files (2026-12-09)
 - **Working tree:** clean
 
 ## Connection status
@@ -25,14 +25,8 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 ## AI agent rules for future development
 
-Inspired by: systemd
-- Study the named open-source counterpart(s) for interface,
-  edge-case, and packaging conventions; adopt what fits SigmaOS
-  identity and record deliberate divergences in the wiki.
-- systemd counterpart: follow unit-file conventions —
-  `[Unit]`/`[Service]`/`[Install]` sections, `Type=`/`ExecStart=`
-  semantics, `systemctl enable` vs `[Install]` WantedBy,
-  journal logging, and tmpfiles.d/sysusers.d drop-ins.
+SigmaOS engineering baseline: SigmaOS engineering conventions.
+
 Fleet-wide rules (apply to every change in this repo):
 
 - SigmaOS-native code and docs only — no upstream project references;
