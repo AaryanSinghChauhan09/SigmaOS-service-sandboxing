@@ -1,6 +1,6 @@
 ---
 name: sigmaos-service-sandboxing-maintenance
-description: Maintain SigmaOS-service-sandboxing (system): service sandboxing
+description: "Maintain SigmaOS-service-sandboxing (system): service sandboxing"
 ---
 
 # SigmaOS-service-sandboxing Maintenance & Parity Skill
