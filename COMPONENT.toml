@@ -7,7 +7,7 @@ description = "service sandboxing"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-service-sandboxing"]
 depends_on = []
 
 [maturity]
