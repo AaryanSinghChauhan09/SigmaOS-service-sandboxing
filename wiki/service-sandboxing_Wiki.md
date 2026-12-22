@@ -4,7 +4,7 @@ service sandboxing
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-service-sandboxing`
 - **Maturity:** Implemented
 - **Language:** rust
 
